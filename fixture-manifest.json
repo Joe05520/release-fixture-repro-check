@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "command": [
+    "python3",
+    "example/generate.py",
+    "--output-dir",
+    "{output_dir}"
+  ],
+  "inputs": [
+    {
+      "path": "example/generate.py",
+      "sha256": "1d5a846a37ade52a52de44f4a5c18487bd34a977c4c04e5fbef1613bc2e827e0"
+    },
+    {
+      "path": "example/sequence.json",
+      "sha256": "cbdb22f6afa33b5c6f3c063a9feea0d28cb534fdf58659c73da5d4ef33338145"
+    }
+  ],
+  "fixtures": [
+    {
+      "path": "fixtures/samples.csv",
+      "sha256": "06a70c890cc16bff52498a92a28af2b69216459f77761d50e657653dcd59535d"
+    },
+    {
+      "path": "fixtures/samples.bin",
+      "sha256": "d3d7eb924b72a570fa04203e4e8cf1dce35184b0bcfa2d1c0d87f2424df326ba"
+    }
+  ]
+}
