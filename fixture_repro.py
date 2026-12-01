@@ -2,16 +2,22 @@
 """Verify the public inputs and fixtures declared in a local Git tag."""
 
 import argparse
+import csv
 from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
+import io
+from itertools import zip_longest
 import json
+import math
 import os
 from pathlib import Path
 import re
 import stat
 import subprocess
 import sys
+
+from offline_runner import OutputError, RunnerError, offline_outputs
 
 
 MANIFEST_NAME = "fixture-manifest.json"
@@ -28,6 +34,8 @@ class CheckError(Exception):
 class FileRecord:
     path: str
     sha256: str
+    comparison: str = "sha256"
+    columns: tuple[tuple[str, float, float], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -57,6 +65,37 @@ def unique_object(pairs):
             raise CheckError(f"duplicate JSON key: {key!r}")
         result[key] = value
     return result
+
+
+def parse_comparison(value):
+    if not isinstance(value, dict):
+        raise CheckError("fixture comparison must be an object")
+    method = value.get("type")
+    if method in ("sha256", "bytes") and set(value) == {"type"}:
+        return method, ()
+    if method != "csv" or set(value) != {"type", "columns"}:
+        raise CheckError("fixture comparison requires type sha256, bytes, or csv")
+    columns = value["columns"]
+    if not isinstance(columns, dict) or not columns:
+        raise CheckError("CSV comparison requires numeric column tolerances")
+    tolerances = []
+    for name, limits in columns.items():
+        if not name or not isinstance(limits, dict) or set(limits) != {"atol", "rtol"}:
+            raise CheckError(f"CSV column {name!r} requires atol and rtol")
+        absolute, relative = limits["atol"], limits["rtol"]
+        if not valid_tolerance(absolute) or not valid_tolerance(relative):
+            raise CheckError(f"invalid CSV tolerances for {name!r}")
+        tolerances.append((name, float(absolute), float(relative)))
+    return method, tuple(tolerances)
+
+
+def valid_tolerance(value):
+    if type(value) not in (int, float):
+        return False
+    try:
+        return math.isfinite(value) and value >= 0
+    except OverflowError:
+        return False
 
 
 def parse_manifest(blob, manifest_path):
@@ -91,8 +130,10 @@ def parse_manifest(blob, manifest_path):
             raise CheckError(f"{key} must be a nonempty array")
         result = []
         for entry in entries:
-            if not isinstance(entry, dict) or set(entry) != {"path", "sha256"}:
-                raise CheckError(f"each {key} entry requires path and sha256")
+            fields = {"path", "sha256"}
+            allowed = (fields, fields | {"comparison"}) if key == "fixtures" else (fields,)
+            if not isinstance(entry, dict) or set(entry) not in allowed:
+                raise CheckError(f"invalid fields in {key} entry")
             path = public_path(entry["path"])
             digest = entry["sha256"]
             if not isinstance(digest, str) or not SHA256.fullmatch(digest):
@@ -100,7 +141,10 @@ def parse_manifest(blob, manifest_path):
             if path.lower() in seen:
                 raise CheckError(f"duplicate manifest path: {path!r}")
             seen.add(path.lower())
-            result.append(FileRecord(path, digest))
+            comparison, columns = parse_comparison(
+                entry.get("comparison", {"type": "sha256"})
+            )
+            result.append(FileRecord(path, digest, comparison, columns))
         return tuple(result)
 
     return Manifest(tuple(command), records("inputs"), records("fixtures"))
@@ -109,6 +153,7 @@ def parse_manifest(blob, manifest_path):
 class TagSnapshot:
     def __init__(self, repo, tag):
         self.repo = repo
+        self.env = {**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""}
         ref = f"refs/tags/{tag}"
         self.git("check-ref-format", ref)
         self.commit = self.git(
@@ -119,7 +164,9 @@ class TagSnapshot:
         return ("git", "--no-replace-objects", "--literal-pathspecs", *args)
 
     def git(self, *args):
-        result = subprocess.run(self.argv(*args), cwd=self.repo, capture_output=True)
+        result = subprocess.run(
+            self.argv(*args), cwd=self.repo, env=self.env, capture_output=True
+        )
         if result.returncode:
             detail = result.stderr.decode("utf-8", errors="replace").strip()
             raise CheckError(f"git {args[0]} failed: {detail or 'invalid reference'}")
@@ -135,7 +182,8 @@ class TagSnapshot:
         if kind != "blob" or mode not in {"100644", "100755"}:
             raise CheckError(f"tag path is not a regular file: {path!r}")
         with subprocess.Popen(
-            self.argv("cat-file", "blob", oid), cwd=self.repo, stdout=subprocess.PIPE
+            self.argv("cat-file", "blob", oid), cwd=self.repo, env=self.env,
+            stdout=subprocess.PIPE,
         ) as process:
             with process.stdout as stream:
                 yield stream
@@ -178,12 +226,61 @@ def check_hash(stream, record, source):
         )
 
 
-def verify_outputs(output_dir, fixtures):
+def compare_csv(reference, candidate, record):
+    tagged = csv.reader(io.TextIOWrapper(reference, encoding="utf-8", newline=""), strict=True)
+    output = csv.reader(io.TextIOWrapper(candidate, encoding="utf-8", newline=""), strict=True)
+    try:
+        header = next(tagged, [])
+        if not header or any(not name for name in header) or len(set(header)) != len(header):
+            raise CheckError("reference CSV needs unique nonempty column names")
+        if header != next(output, []):
+            raise CheckError("column headers differ")
+        tolerances = {name: (atol, rtol) for name, atol, rtol in record.columns}
+        if tolerances.keys() - set(header):
+            raise CheckError("declared numeric column missing from header")
+        for index, (expected, actual) in enumerate(zip_longest(tagged, output), start=2):
+            if expected is None or actual is None:
+                raise CheckError(f"row count differs at row {index}")
+            if len(expected) != len(header) or len(actual) != len(header):
+                raise CheckError(f"column count differs from the header at row {index}")
+            for name, left, right in zip(header, expected, actual):
+                if name in tolerances:
+                    atol, rtol = tolerances[name]
+                    first, second = float(left), float(right)
+                    matches = (
+                        math.isfinite(first) and math.isfinite(second)
+                        and math.isclose(first, second, abs_tol=atol, rel_tol=rtol)
+                    )
+                else:
+                    matches = left == right
+                if not matches:
+                    raise CheckError(f"row {index}, column {name!r} differs")
+    except (CheckError, csv.Error, ValueError) as error:
+        raise CheckError(f"output CSV comparison failed for {record.path!r}: {error}") from error
+
+
+def compare_output(snapshot, candidate, record):
+    if record.comparison == "sha256":
+        check_hash(candidate, record, "output")
+        return
+    with snapshot.file(record.path) as reference:
+        if record.comparison == "csv":
+            compare_csv(reference, candidate, record)
+            return
+        while True:
+            expected = reference.read(65536)
+            if candidate.read(65536) != expected:
+                raise CheckError(f"output byte mismatch for {record.path!r}")
+            if not expected:
+                return
+
+
+def verify_outputs(snapshot, output_dir, fixtures):
     root_fd = os.open(output_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         for record in fixtures:
             with output_file(root_fd, record.path) as stream:
-                check_hash(stream, record, "output")
+                compare_output(snapshot, stream, record)
     finally:
         os.close(root_fd)
 
@@ -193,8 +290,17 @@ def main():
     parser.add_argument("--repo", type=Path, default=Path("."), help="local Git repository")
     parser.add_argument("--tag", required=True, help="exact local Git tag name")
     parser.add_argument("--manifest", default=MANIFEST_NAME, help="path in the tagged tree")
-    parser.add_argument("--output-dir", type=Path, help="candidate output directory to compare")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--output-dir", type=Path, help="candidate output directory to compare")
+    modes.add_argument("--offline", action="store_true", help="run the trusted snapshot in Docker")
+    parser.add_argument("--trust-commit", help="full Git commit ID explicitly approved for execution")
+    parser.add_argument("--image", help="trusted, preinstalled Docker image ID (sha256:...)")
+    parser.add_argument("--docker-context", default="default", help="local Docker Unix-socket context")
     args = parser.parse_args()
+    if args.offline and (not args.trust_commit or not args.image):
+        parser.error("--offline requires --trust-commit and --image")
+    if not args.offline and (args.trust_commit or args.image or args.docker_context != "default"):
+        parser.error("Docker and trust options require --offline")
 
     try:
         manifest_path = public_path(args.manifest)
@@ -204,9 +310,25 @@ def main():
         for record in (*manifest.inputs, *manifest.fixtures):
             with snapshot.file(record.path) as stream:
                 check_hash(stream, record, "tagged")
-        if args.output_dir is not None:
-            verify_outputs(args.output_dir, manifest.fixtures)
-    except (CheckError, OSError) as error:
+        if args.offline:
+            if args.trust_commit != snapshot.commit:
+                raise RunnerError("tag does not resolve to the explicitly trusted commit")
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", manifest.command[0]):
+                raise CheckError("offline command executable must be a name on the container PATH")
+            sources = (manifest_path, *(record.path for record in manifest.inputs))
+            outputs = tuple(record.path for record in manifest.fixtures)
+            command = tuple("/output/work" if arg == OUTPUT_TOKEN else arg for arg in manifest.command)
+            with offline_outputs(args.docker_context, args.image, snapshot.file, sources,
+                                 command, outputs) as open_output:
+                for record in manifest.fixtures:
+                    with open_output(record.path) as stream:
+                        compare_output(snapshot, stream, record)
+        elif args.output_dir is not None:
+            verify_outputs(snapshot, args.output_dir, manifest.fixtures)
+    except RunnerError as error:
+        print(f"INDETERMINATE: {error}", file=sys.stderr)
+        return 2
+    except (CheckError, OSError, OutputError) as error:
         print(f"FAIL: {error}", file=sys.stderr)
         return 1
 
@@ -214,8 +336,13 @@ def main():
         f"PASS: {args.tag} ({snapshot.commit}) verified "
         f"{len(manifest.inputs)} input(s) and {len(manifest.fixtures)} tagged fixture(s)."
     )
-    if args.output_dir is not None:
-        print(f"PASS: {len(manifest.fixtures)} candidate output(s) matched by SHA-256.")
+    if args.offline or args.output_dir is not None:
+        methods = ", ".join(sorted({
+            {"bytes": "bytes", "sha256": "SHA-256", "csv": "CSV tolerances"}[record.comparison]
+            for record in manifest.fixtures
+        }))
+        kind = "isolated" if args.offline else "candidate"
+        print(f"PASS: {len(manifest.fixtures)} {kind} output(s) matched by {methods}.")
     return 0
 
 
